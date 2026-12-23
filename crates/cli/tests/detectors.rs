@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use zj_herdr::agents;
-use zj_herdr::detect::{self, AiderDetector, ClaudeDetector, CodexDetector, Detector};
+use zj_herdr::detect::{
+    self, AiderDetector, AntigravityDetector, ClaudeDetector, CodexDetector, Detector, DshDetector,
+};
 use zj_herdr::procs::{ProcInfo, RawProc};
 use zj_herdr::scan::Scanner;
 use zj_herdr::transcript::claude_slug;
@@ -272,20 +274,20 @@ fn codex_unknown_cwd_has_no_opinion() {
 
 #[test]
 fn other_agents_use_cpu_only() {
-    assert_eq!(
-        AiderDetector
-            .detect(&proc("aider", "/w", T0, 30.0))
-            .unwrap()
-            .state,
-        AgentState::Working
-    );
-    assert_eq!(
-        AiderDetector
-            .detect(&proc("aider", "/w", T0, 0.1))
-            .unwrap()
-            .state,
-        AgentState::Idle
-    );
+    for (det, kind) in [
+        (&AiderDetector as &dyn Detector, "aider"),
+        (&DshDetector, "dsh"),
+        (&AntigravityDetector, "antigravity"),
+    ] {
+        assert_eq!(
+            det.detect(&proc(kind, "/w", T0, 30.0)).unwrap().state,
+            AgentState::Working
+        );
+        assert_eq!(
+            det.detect(&proc(kind, "/w", T0, 0.1)).unwrap().state,
+            AgentState::Idle
+        );
+    }
 }
 
 fn raw(pid: u32, ppid: u32, argv: &[&str], cpu: f32) -> RawProc {

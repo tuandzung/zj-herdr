@@ -98,15 +98,15 @@ pub fn find_agents(procs: &[RawProc], self_pid: u32, sampled_at: u64) -> Vec<Pro
 
     let mut found: Vec<ProcInfo> = kinds
         .iter()
-        .filter(|(pid, spec)| {
-            let parent = by_pid[pid].ppid.filter(|pp| pp != *pid);
+        .filter(|(&pid, &spec)| {
+            let parent = by_pid[&pid].ppid.filter(|pp| *pp != pid);
             let helper = parent.is_some_and(|pp| {
                 kinds.get(&pp).is_some_and(|k| k.kind == spec.kind)
                     && by_pid
                         .get(&pp)
                         .is_some_and(|p| agents::is_script_launcher(&p.name, &p.argv))
             });
-            !helper
+            !helper && (spec.kind != "antigravity" || !is_desktop_editor(pid, &by_pid, &children))
         })
         .map(|(&pid, &spec)| {
             let p = by_pid[&pid];
@@ -140,6 +140,23 @@ pub fn find_agents(procs: &[RawProc], self_pid: u32, sampled_at: u64) -> Vec<Pro
         .collect();
     found.sort_by_key(|p| p.pid);
     found
+}
+
+/// The Electron desktop editor's main process has direct `--type=renderer`
+/// (or `--type=zygote`, etc.) children of its own binary, unlike the CLI.
+fn is_desktop_editor(
+    root: u32,
+    by_pid: &HashMap<u32, &RawProc>,
+    children: &HashMap<u32, Vec<u32>>,
+) -> bool {
+    children.get(&root).is_some_and(|kids| {
+        kids.iter().any(|pid| {
+            by_pid.get(pid).is_some_and(|p| {
+                agents::identify(&p.name, p.exe.as_deref(), &p.argv)
+                    .is_some_and(|s| agents::is_desktop_editor_child(s, &p.argv))
+            })
+        })
+    })
 }
 
 fn subtree_cpu(
@@ -410,5 +427,130 @@ mod tests {
         let found = find_agents(&[me, a, b], 5, 0);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].pid, 6);
+    }
+
+    #[test]
+    fn folds_dst_launcher_and_host_entry_into_outer_pid() {
+        let mut shell = proc(10, 1, &["/usr/bin/fish"]);
+        shell.pane = pane("dot", 16);
+
+        let mut outer = proc(
+            100,
+            10,
+            &[
+                "node",
+                "/home/u/.cache/.bun/bin/dst",
+                "--",
+                "headless run fails",
+            ],
+        );
+        outer.name = "dsh-tui".into();
+        outer.exe = Some("/home/u/.local/share/mise/installs/node/26.11.1/bin/node".into());
+
+        let mut inner = proc(
+            101,
+            100,
+            &[
+                "/home/u/.local/share/mise/installs/node/26.11.1/bin/node",
+                "/home/u/.dsh/profiles/dsh-tui/node_modules/@deepseek-harness-tui/dsh-tui/lib/bundle/dsh-adapter/host-entry.js",
+                "--",
+                "headless run fails",
+            ],
+        );
+        inner.name = "dsh-tui".into();
+        inner.exe = Some("/home/u/.local/share/mise/installs/node/26.11.1/bin/node".into());
+
+        let one_shot = proc(
+            102,
+            10,
+            &[
+                "node",
+                "/home/u/.cache/.bun/bin/dsh",
+                "headless",
+                "run tests",
+            ],
+        );
+        let found = find_agents(&[shell, outer, inner, one_shot], 999, 0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].pid, 100);
+        assert_eq!(found[0].spec.kind, "dsh");
+        assert_eq!(found[0].pane, pane("dot", 16));
+    }
+
+    #[test]
+    fn skips_antigravity_server_subcommands_one_shot_and_desktop_editor() {
+        let mut shell3 = proc(10, 1, &["/usr/bin/fish"]);
+        shell3.pane = pane("dot", 3);
+        let mut shell18 = proc(11, 1, &["/usr/bin/fish"]);
+        shell18.pane = pane("dot", 18);
+
+        let mut server = proc(20, 10, &["antigravity", "server", "run"]);
+        server.pane = pane("dot", 3);
+        let mut hosted = proc(21, 20, &["antigravity", "--conversation", "c1"]);
+        hosted.pane = pane("dot", 3);
+
+        let acp = proc(22, 10, &["antigravity", "acp", "--stdio"]);
+        let agentview = proc(23, 10, &["antigravity", "agentview"]);
+        let one_shot = proc(24, 10, &["antigravity", "-p", "hi"]);
+
+        let editor_main = proc(30, 1, &["/usr/share/antigravity/antigravity"]);
+        let editor_zygote = proc(
+            31,
+            30,
+            &["/usr/share/antigravity/antigravity", "--type=zygote"],
+        );
+        let editor_utility = proc(
+            32,
+            30,
+            &["/usr/share/antigravity/antigravity", "--type=utility"],
+        );
+        let editor_helper = proc(
+            33,
+            32,
+            &[
+                "/usr/share/antigravity/antigravity",
+                "/usr/share/antigravity/resources/app/out/jsonServerMain",
+                "--node-ipc",
+            ],
+        );
+
+        let cli = proc(
+            40,
+            11,
+            &["antigravity", "--model", "x", "-i", "server is down"],
+        );
+        // An editor launched below a CLI session's shell does not hide the CLI.
+        let sub_shell = proc(41, 40, &["/bin/sh", "-c", "antigravity /w/other"]);
+        let sub_editor = proc(42, 41, &["/usr/share/antigravity/antigravity", "/w/other"]);
+        let sub_renderer = proc(
+            43,
+            42,
+            &["/usr/share/antigravity/antigravity", "--type=renderer"],
+        );
+
+        let found = find_agents(
+            &[
+                shell3,
+                shell18,
+                server,
+                hosted,
+                acp,
+                agentview,
+                one_shot,
+                editor_main,
+                editor_zygote,
+                editor_utility,
+                editor_helper,
+                cli,
+                sub_shell,
+                sub_editor,
+                sub_renderer,
+            ],
+            999,
+            0,
+        );
+        let pids: Vec<(u32, Option<Pane>)> =
+            found.iter().map(|p| (p.pid, p.pane.clone())).collect();
+        assert_eq!(pids, [(21, None), (40, pane("dot", 18))]);
     }
 }

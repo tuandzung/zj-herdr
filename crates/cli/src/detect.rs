@@ -583,6 +583,10 @@ signal_detector! {
     PiDetector => "pi";
     /// Aider: process signals only.
     AiderDetector => "aider";
+    /// DeepSeek Harness: process signals only.
+    DshDetector => "dsh";
+    /// Antigravity CLI: process signals only.
+    AntigravityDetector => "antigravity";
 }
 
 /// Where agents keep their transcripts on this machine.
@@ -629,6 +633,8 @@ impl Roots {
         out.push(Box::new(CursorAgentDetector));
         out.push(Box::new(PiDetector));
         out.push(Box::new(AiderDetector));
+        out.push(Box::new(DshDetector));
+        out.push(Box::new(AntigravityDetector));
         out
     }
 }

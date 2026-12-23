@@ -54,6 +54,16 @@ pub const KNOWN_AGENTS: &[AgentSpec] = &[
         names: &["aider"],
         resume: None,
     },
+    AgentSpec {
+        kind: "dsh",
+        names: &["dsh", "dst", "dsh-tui"],
+        resume: None,
+    },
+    AgentSpec {
+        kind: "antigravity",
+        names: &["antigravity"],
+        resume: None,
+    },
 ];
 
 /// Interpreters that run agents shipped as scripts (`node .../bin/gemini`).
@@ -120,18 +130,22 @@ pub fn is_script_launcher(name: &str, argv: &[String]) -> bool {
 /// Identify an agent from a process name, executable path and argv.
 pub fn identify(name: &str, exe: Option<&str>, argv: &[String]) -> Option<&'static AgentSpec> {
     // A binary exec'd from a descriptor (`/proc/self/fd/3`), as Claude Code's
-    // sandbox runs each shell command: its exe says nothing of what it is.
-    if argv
-        .first()
-        .is_some_and(|a| a.starts_with("/proc/self/fd/"))
+    // sandbox runs each shell command, or Antigravity's sandbox wrapper
+    // (`comm=exe`, re-exec'd from `/proc/self/exe`): neither is an agent.
+    if name == "exe"
+        || argv
+            .first()
+            .is_some_and(|a| a.starts_with("/proc/self/fd/"))
     {
         return None;
     }
-    if let Some(spec) = by_name(name).or_else(|| exe.and_then(by_name)) {
+    let direct =
+        |p: &str| by_name(p).filter(|_| basename(p) != "dsh" || is_script_launcher(name, argv));
+    if let Some(spec) = direct(name).or_else(|| exe.and_then(direct)) {
         return Some(spec);
     }
     let first = argv.first()?;
-    if let Some(spec) = by_name(first) {
+    if let Some(spec) = direct(first) {
         return Some(spec);
     }
     if is_interpreter(first) || is_interpreter(name) {
@@ -176,36 +190,244 @@ pub fn is_mcp_server(argv: &[String]) -> bool {
         .is_some_and(|w| w == "mcp" || w == "mcp-server")
 }
 
-/// Whether the process hosts the pty of a Claude Code background session:
-/// what runs under it is in no pane, whatever Zellij variables it has.
-pub fn is_session_host(spec: &AgentSpec, argv: &[String]) -> bool {
-    claude_subcommand(spec, argv) == Some("bg-pty-host")
+/// Antigravity flags that consume the next argument as a value.
+const ANTIGRAVITY_VALUE_FLAGS: &[&str] = &[
+    "add-dir",
+    "agent",
+    "app-data-dir",
+    "app_data_dir",
+    "conversation",
+    "effort",
+    "gemini-dir",
+    "gemini_dir",
+    "hub-port",
+    "i",
+    "input-format",
+    "json-schema",
+    "log-file",
+    "mode",
+    "model",
+    "output-format",
+    "p",
+    "print",
+    "print-timeout",
+    "project",
+    "prompt",
+    "prompt-interactive",
+    "r",
+    "resume",
+    "settings",
+];
+
+const DSH_VALUE_FLAGS: &[&str] = &["profile", "from-default-profile", "patch"];
+const DST_MACHINERY: &[&str] = &[
+    "cli",
+    "doctor",
+    "update",
+    "migrate",
+    "safe",
+    "session",
+    "models",
+    "skills",
+    "mcp",
+    "auth",
+    "capabilities",
+    "version",
+    "help",
+];
+
+fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
+    let rest = arg
+        .strip_prefix("--")
+        .or_else(|| arg.strip_prefix('-'))
+        .filter(|r| !r.is_empty())?;
+    Some(
+        rest.split_once('=')
+            .map_or((rest, None), |(f, v)| (f, Some(v))),
+    )
 }
 
-/// Whether an agent-looking process is machinery rather than a session: the
-/// Claude Code daemon, its pty hosts, and spare workers nobody claimed yet
-/// (they still sit in the daemon's `spare` directory).
-pub fn is_machinery(spec: &AgentSpec, argv: &[String], cwd: Option<&Path>) -> bool {
-    match claude_subcommand(spec, argv) {
-        Some(sub) if CLAUDE_MACHINERY.contains(&sub) => true,
-        Some(CLAUDE_SPARE) => cwd.is_none_or(|c| c.ends_with("spare")),
+fn program_args(argv: &[String]) -> Option<(&str, &[String])> {
+    let first = argv.first()?;
+    if is_interpreter(first) {
+        let idx = argv
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, a)| !a.starts_with('-'))?
+            .0;
+        Some((basename(&argv[idx]), &argv[idx + 1..]))
+    } else {
+        Some((basename(first), &argv[1..]))
+    }
+}
+
+#[derive(Default)]
+struct AntigravityArgs<'a> {
+    subcommand: Option<&'a str>,
+    print: bool,
+    interactive: bool,
+    hub: bool,
+    desktop_type: bool,
+}
+
+fn parse_antigravity(argv: &[String]) -> AntigravityArgs<'_> {
+    let mut out = AntigravityArgs::default();
+    let args = argv.get(1..).unwrap_or(&[]);
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some((flag, inline)) = split_flag(arg) {
+            if flag == "type" {
+                out.desktop_type = true;
+            }
+            if flag == "hub" {
+                out.hub = true;
+            }
+            if matches!(flag, "i" | "prompt-interactive") {
+                out.interactive = true;
+            }
+            if matches!(flag, "p" | "print" | "prompt") {
+                out.print = true;
+            }
+            if inline.is_none() && ANTIGRAVITY_VALUE_FLAGS.contains(&flag) {
+                i += 1;
+            }
+        } else if out.subcommand.is_none() {
+            out.subcommand = Some(arg);
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Default)]
+struct DshArgs {
+    one_shot: bool,
+    machinery: bool,
+}
+
+fn parse_dsh_native(args: &[String]) -> DshArgs {
+    let mut out = DshArgs::default();
+    let mut profile = args
+        .first()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with('-'));
+    let mut i = usize::from(profile.is_some());
+    if profile == Some("plugin") {
+        return DshArgs {
+            machinery: true,
+            ..out
+        };
+    }
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let Some((flag, inline)) = split_flag(arg) else {
+            break;
+        };
+        let val = inline.or_else(|| args.get(i + 1).map(String::as_str));
+        if flag == "profile" {
+            profile = val;
+        }
+        if inline.is_none() && DSH_VALUE_FLAGS.contains(&flag) {
+            i += 1;
+        }
+        i += 1;
+    }
+    match profile {
+        Some("headless") => out.one_shot = true,
+        Some("web") => out.machinery = true,
+        _ => {}
+    }
+    out
+}
+
+fn parse_dst(args: &[String]) -> DshArgs {
+    match args.first().map(String::as_str) {
+        Some("run" | "-p" | "--print") => DshArgs {
+            one_shot: true,
+            machinery: false,
+        },
+        Some("dsh") => parse_dsh_native(&args[1..]),
+        Some(w) if DST_MACHINERY.contains(&w) => DshArgs {
+            one_shot: false,
+            machinery: true,
+        },
+        _ => DshArgs::default(),
+    }
+}
+
+fn parse_dsh(argv: &[String]) -> DshArgs {
+    let Some((prog, args)) = program_args(argv) else {
+        return DshArgs::default();
+    };
+    if prog == "dsh" {
+        parse_dsh_native(args)
+    } else {
+        parse_dst(args)
+    }
+}
+
+/// Whether the process is an Electron helper child (`--type=renderer`, etc.)
+/// of the Antigravity desktop editor.
+pub fn is_desktop_editor_child(spec: &AgentSpec, argv: &[String]) -> bool {
+    spec.kind == "antigravity" && parse_antigravity(argv).desktop_type
+}
+
+/// Whether the process hosts the pty of a Claude Code background session or
+/// is Antigravity's shared local server: what runs under it is in no pane,
+/// whatever Zellij variables it inherited.
+pub fn is_session_host(spec: &AgentSpec, argv: &[String]) -> bool {
+    match spec.kind {
+        "claude" => claude_subcommand(spec, argv) == Some("bg-pty-host"),
+        "antigravity" => matches!(
+            parse_antigravity(argv).subcommand,
+            Some("server" | "remote-control")
+        ),
         _ => false,
     }
 }
 
-/// Whether the process is a headless one-shot run (`claude -p ...`), as
-/// hooks and plugins start: it answers one prompt and exits within seconds,
-/// so it is no agent to watch. Long-lived headless sessions
-/// (`--input-format stream-json`) are agents and are kept.
+/// Whether an agent-looking process is machinery rather than a session: the
+/// Claude Code daemon, its pty hosts, unclaimed spare workers, Antigravity's
+/// server/subcommands/web hub/desktop editor helpers, or DSH web/CLI tools.
+pub fn is_machinery(spec: &AgentSpec, argv: &[String], cwd: Option<&Path>) -> bool {
+    match spec.kind {
+        "claude" => match claude_subcommand(spec, argv) {
+            Some(sub) if CLAUDE_MACHINERY.contains(&sub) => true,
+            Some(CLAUDE_SPARE) => cwd.is_none_or(|c| c.ends_with("spare")),
+            _ => false,
+        },
+        "antigravity" => {
+            let parsed = parse_antigravity(argv);
+            parsed.desktop_type
+                || parsed.hub
+                || (parsed.subcommand.is_some() && !parsed.interactive)
+        }
+        "dsh" => parse_dsh(argv).machinery,
+        _ => false,
+    }
+}
+
+/// Whether the process is a headless one-shot run (`claude -p`,
+/// `antigravity -p`/`--print`/`--prompt`, `dsh headless`, `dst -p`/`run`),
+/// which answers one prompt and exits rather than running a session.
 pub fn is_one_shot(spec: &AgentSpec, argv: &[String]) -> bool {
-    // `argv[0]` may be retitled (`"claude bg-spare"`); the flags follow it.
-    let mut words = argv
-        .first()
-        .into_iter()
-        .flat_map(|a| a.split_whitespace())
-        .skip(1)
-        .chain(argv.iter().skip(1).map(String::as_str));
-    spec.kind == "claude" && words.any(|w| w == "-p" || w == "--print")
+    match spec.kind {
+        "claude" => {
+            // `argv[0]` may be retitled (`"claude bg-spare"`); the flags follow it.
+            let mut words = argv
+                .first()
+                .into_iter()
+                .flat_map(|a| a.split_whitespace())
+                .skip(1)
+                .chain(argv.iter().skip(1).map(String::as_str));
+            words.any(|w| w == "-p" || w == "--print")
+        }
+        "antigravity" => parse_antigravity(argv).print,
+        "dsh" => parse_dsh(argv).one_shot,
+        _ => false,
+    }
 }
 
 /// Whether the process is a Claude run allowed no tools at all
@@ -435,5 +657,226 @@ mod tests {
             assert!(resume_command("claude", bad).is_none(), "accepted {bad:?}");
         }
         assert!(resume_command("codex", "0196a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").is_some());
+    }
+
+    #[test]
+    fn identifies_dsh_and_antigravity() {
+        let dst = identify(
+            "dsh-tui",
+            Some("/home/u/.local/share/mise/installs/node/26.11.1/bin/node"),
+            &argv(&["node", "/home/u/.cache/.bun/bin/dst", "--", "fix"]),
+        )
+        .unwrap();
+        assert_eq!(dst.kind, "dsh");
+        assert!(is_script_launcher(
+            "dsh-tui",
+            &argv(&["node", "/home/u/.cache/.bun/bin/dst", "--", "fix"])
+        ));
+
+        let host_entry = identify(
+            "dsh-tui",
+            Some("/home/u/.local/share/mise/installs/node/26.11.1/bin/node"),
+            &argv(&[
+                "/home/u/.local/share/mise/installs/node/26.11.1/bin/node",
+                "/home/u/.dsh/profiles/dsh-tui/node_modules/@deepseek-harness-tui/dsh-tui/lib/bundle/dsh-adapter/host-entry.js",
+                "--",
+                "fix",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(host_entry.kind, "dsh");
+
+        let dsh = identify(
+            "node",
+            Some("/usr/bin/node"),
+            &argv(&["node", "/home/u/.cache/.bun/bin/dsh", "tui"]),
+        )
+        .unwrap();
+        assert_eq!(dsh.kind, "dsh");
+
+        // Debian's `/usr/bin/dsh` (distributed shell) is not an agent.
+        assert!(identify(
+            "dsh",
+            Some("/usr/bin/dsh"),
+            &argv(&["/usr/bin/dsh", "-i", "-c", "-g", "prod", "--", "/bin/sh"]),
+        )
+        .is_none());
+        assert!(identify("dsh", None, &argv(&["dsh", "tui"])).is_none());
+
+        let ag = identify(
+            "antigravity",
+            Some("/home/u/.local/bin/antigravity"),
+            &argv(&["antigravity", "--model", "x", "-i", "hi"]),
+        )
+        .unwrap();
+        assert_eq!(ag.kind, "antigravity");
+        assert!(identify(
+            "exe",
+            Some("/home/u/.local/bin/antigravity"),
+            &argv(&["/home/u/.local/bin/antigravity"]),
+        )
+        .is_none());
+        assert!(resume_command("dsh", "s1").is_none());
+        assert!(resume_command("antigravity", "c1").is_none());
+    }
+
+    #[test]
+    fn one_shot_antigravity_and_dsh_runs_are_not_agents() {
+        let ag = spec("antigravity").unwrap();
+        for cmd in [
+            &["antigravity", "-p", "hi"][..],
+            &["antigravity", "--print", "hi"],
+            &["antigravity", "--prompt", "hi"],
+            &["antigravity", "--model=x", "-p", "hi"],
+            &["antigravity", "--model", "x", "--print=hi"],
+            &["antigravity", "--add-dir", "/w", "-p", "hi"],
+        ] {
+            assert!(is_one_shot(ag, &argv(cmd)), "{cmd:?}");
+        }
+        for cmd in [
+            &["antigravity"][..],
+            &["antigravity", "--model", "x", "-i", "server is down"],
+            &["antigravity", "--model", "-p", "-i", "-p"],
+            &["antigravity", "--conversation", "c1"],
+            &["antigravity", "-r", "c1"],
+            &["antigravity", "--resume", "c1"],
+        ] {
+            assert!(!is_one_shot(ag, &argv(cmd)), "{cmd:?}");
+        }
+
+        let dsh = spec("dsh").unwrap();
+        for cmd in [
+            &["node", "/opt/bin/dsh", "headless", "run tests"][..],
+            &[
+                "node",
+                "/opt/bin/dsh",
+                "headless",
+                "--patch",
+                "./x.yml",
+                "hi",
+            ],
+            &["node", "/opt/bin/dsh", "--profile", "headless", "run"],
+            &["node", "/opt/bin/dsh", "--profile=headless", "run"],
+            &["node", "/opt/bin/dsh", "--patch=x", "--profile", "headless"],
+            &["node", "/opt/bin/dst", "-p", "fix bug"],
+            &["node", "/opt/bin/dst", "--print", "fix bug"],
+            &["node", "/opt/bin/dst", "run", "fix bug"],
+            &["node", "/opt/bin/dst", "dsh", "headless", "fix"],
+            &["dst", "run", "fix"],
+        ] {
+            assert!(is_one_shot(dsh, &argv(cmd)), "{cmd:?}");
+        }
+        assert!(!is_one_shot(dsh, &[]));
+        for cmd in [
+            &["node", "/opt/bin/dst", "--", "run"][..],
+            &["node", "/opt/bin/dst", "--", "headless run fails"],
+            &[
+                "node",
+                "/opt/bin/dst",
+                "--backend",
+                "claude",
+                "run",
+                "tests",
+            ],
+            &["node", "/opt/bin/dst", "-c", "-p"],
+            &["node", "/opt/bin/dsh", "tui", "--", "headless"],
+            &["node", "/opt/bin/dsh", "--profile", "tui", "headless"],
+            &[
+                "node",
+                "/opt/bin/dsh",
+                "--profile",
+                "tui",
+                "--patch",
+                "./headless.yml",
+            ],
+            &["node", "/opt/bin/dst", "--resume", "s1"],
+        ] {
+            assert!(!is_one_shot(dsh, &argv(cmd)), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn skips_antigravity_server_subcommands_and_desktop_editor() {
+        let ag = spec("antigravity").unwrap();
+        for cmd in [
+            &["antigravity", "server", "run"][..],
+            &["antigravity", "server", "start"],
+            &["antigravity", "--add-dir", "/w", "server", "run"],
+            &["antigravity", "remote-control", "start"],
+        ] {
+            assert!(is_machinery(ag, &argv(cmd), None), "{cmd:?}");
+            assert!(is_session_host(ag, &argv(cmd)), "{cmd:?}");
+        }
+        for cmd in [
+            &["antigravity", "acp"][..],
+            &["antigravity", "acp", "--worker"],
+            &["antigravity", "mcp", "list"],
+            &["antigravity", "mic-serve"],
+            &["antigravity", "agentview"],
+            &["antigravity", "conversations", "list"],
+            &["antigravity", "login"],
+            &["antigravity", "usage"],
+            &["antigravity", "--hub"],
+            &["antigravity", "--hub", "--hub-port", "8080"],
+            &["antigravity", "--expose-gc", "server.js"],
+            &[
+                "/usr/share/antigravity/antigravity",
+                "/usr/share/antigravity/resources/app/out/jsonServerMain",
+                "--node-ipc",
+            ],
+        ] {
+            assert!(is_machinery(ag, &argv(cmd), None), "{cmd:?}");
+            assert!(!is_session_host(ag, &argv(cmd)), "{cmd:?}");
+        }
+        for cmd in [
+            &["antigravity", "--type=renderer"][..],
+            &["antigravity", "/w/proj", "--type=gpu-process"],
+            &["antigravity", "--type", "zygote"],
+        ] {
+            assert!(is_machinery(ag, &argv(cmd), None), "{cmd:?}");
+            assert!(is_desktop_editor_child(ag, &argv(cmd)), "{cmd:?}");
+        }
+        for cmd in [
+            &["antigravity", "--model", "x", "-i", "server is down"][..],
+            &["antigravity", "--new-flag", "v", "-i", "x"],
+            &[
+                "antigravity",
+                "--gemini_dir",
+                "/tmp/g",
+                "--app_data_dir",
+                "/tmp/a",
+            ],
+            &["antigravity", "-i", "fix --type=renderer"],
+            &["antigravity", "-i", "check --hub"],
+        ] {
+            assert!(!is_machinery(ag, &argv(cmd), None), "{cmd:?}");
+            assert!(!is_session_host(ag, &argv(cmd)), "{cmd:?}");
+            assert!(!is_desktop_editor_child(ag, &argv(cmd)), "{cmd:?}");
+        }
+
+        let dsh = spec("dsh").unwrap();
+        for cmd in [
+            &["node", "/opt/bin/dsh", "plugin", "--profile", "tui", "list"][..],
+            &["node", "/opt/bin/dsh", "web"],
+            &["node", "/opt/bin/dsh", "--profile", "web"],
+            &["node", "/opt/bin/dst", "dsh", "web"],
+            &["node", "/opt/bin/dst", "cli", "session", "list"],
+            &["node", "/opt/bin/dst", "doctor"],
+            &["node", "/opt/bin/dst", "safe"],
+            &["node", "/opt/bin/dst", "session", "list"],
+            &["node", "/opt/bin/dst", "models", "list"],
+            &["node", "/opt/bin/dst", "skills", "list"],
+            &["node", "/opt/bin/dst", "auth", "status"],
+            &["node", "/opt/bin/dst", "capabilities"],
+        ] {
+            assert!(is_machinery(dsh, &argv(cmd), None), "{cmd:?}");
+        }
+        for cmd in [
+            &["node", "/opt/bin/dst", "--", "cli doctor"][..],
+            &["node", "/opt/bin/dst", "--backend", "dsh", "safe"],
+            &["node", "/opt/bin/dsh", "--profile", "tui", "web"],
+        ] {
+            assert!(!is_machinery(dsh, &argv(cmd), None), "{cmd:?}");
+        }
     }
 }
