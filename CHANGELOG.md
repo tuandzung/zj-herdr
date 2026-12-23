@@ -6,6 +6,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Process-signal detection (`working`, `idle`, `done`) for DeepSeek Harness
+  (`dsh`, `dst`, `dsh-tui`) and the Antigravity CLI (`antigravity`).
+
 ## [0.3.5] - 2026-11-13
 
 ### Changed

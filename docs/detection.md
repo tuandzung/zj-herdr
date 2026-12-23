@@ -1,30 +1,42 @@
 # How detection works
 
 `zj-herdr scan` looks for processes of known agents (`claude`, `codex`,
-`opencode`, `gemini`, `copilot`, `cursor-agent`, `pi`, `aider`; the table is
-`crates/cli/src/agents.rs`), reads `ZELLIJ_SESSION_NAME` and `ZELLIJ_PANE_ID`
-from the process environment (or its nearest ancestor's) to find the pane,
-and derives a state. A process counts as an agent when its name, its
-executable or its first argument is a known name, including a versioned
-binary (`.../claude/versions/2.1.3`) and a script run by an interpreter
-(`node .../bin/gemini`, `python3 .../aider`).
+`opencode`, `gemini`, `copilot`, `cursor-agent`, `pi`, `aider`, `dsh`,
+`antigravity`; the table is `crates/cli/src/agents.rs`), reads
+`ZELLIJ_SESSION_NAME` and `ZELLIJ_PANE_ID` from the process environment (or
+its nearest ancestor's) to find the pane, and derives a state. A process
+counts as an agent when its name, its executable or its first argument is a
+known name, including a versioned binary (`.../claude/versions/2.1.3`) and
+a script run by an interpreter (`node .../bin/gemini`, `python3 .../aider`).
+`dsh` is matched only when run through an interpreter, so Debian's
+distributed shell (`/usr/bin/dsh`) does not match.
 
 What is not listed:
 
 - Programs exec'd from a file descriptor (`/proc/self/fd/N`), as Claude Code
-  runs each command of its sandboxed shell: they are commands, not agents.
+  runs each command of its sandboxed shell, and Antigravity's sandbox
+  wrapper (`comm=exe`): they are commands, not agents.
 - Claude Code's own background machinery: `claude daemon`, its `bg-pty-host`
   processes, and `bg-spare` workers still waiting in the daemon's `spare`
   directory. A claimed `bg-spare` is a background session and is listed
   outside Zellij, whatever pane variables it inherited from the daemon; so is
   any session that runs under a `bg-pty-host`.
-- Headless one-shot runs (`claude -p`/`--print`, as hooks and plugins start
-  them), whatever other flags they carry. Headless sessions started without
-  `-p` (`--input-format stream-json`) are listed.
+- Headless one-shot runs (`claude -p`/`--print`, `antigravity -p`/`--print`/
+  `--prompt`, `dsh headless`/`--profile headless`, `dst -p`/`--print`/`run`).
+  `claude --input-format stream-json`, `antigravity -i`, `dsh --profile tui
+  headless`, and `dst` with a flag before `run` stay listed.
 - Claude runs allowed no tools (`--tools=` or `--tools ""`): helpers that
   plugins drive over the SDK.
+- Antigravity's shared local server (`antigravity server`), web UI (`--hub`),
+  subcommands and positional arguments (`acp`, `mcp`, `remote-control`,
+  `mic-serve`, `agentview`, editor helpers), and the desktop editor (direct
+  `--type=...` children). Sessions under `server` or `remote-control` are
+  listed outside Zellij.
+- DeepSeek Harness non-session profiles and commands (`dsh web`,
+  `dsh --profile web`, `dsh plugin`, and `dst` maintenance/CLI subcommands).
 - A process of an agent's own kind directly below a script launcher of that
-  kind (Codex's node launcher and its native binary): the two are one agent.
+  kind (Codex's node launcher and its native binary, or DeepSeek Harness's
+  `dst` launcher and its `host-entry.js` child): the two are one agent.
   An agent started by another agent's shell tool is listed on its own.
 
 | State | Rule |
@@ -99,4 +111,5 @@ exceptions, each sent as one line of at most 60 characters:
 Prompts and replies are otherwise never read. Known limits: a quiet tool (a
 long `sleep`, a stalled download) awaiting no permission looks `blocked`, and
 when two Claude agents in one directory both `/clear` at about the same time
-their new transcripts can be swapped.
+their new transcripts can be swapped. With a shared Antigravity server, tools
+may run under the server, so the CLI can look idle in the middle of a turn.

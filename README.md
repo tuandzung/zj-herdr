@@ -25,6 +25,8 @@
   <img alt="Cursor Agent" src="https://img.shields.io/badge/Cursor%20Agent-cpu%20only-5A5A5A">
   <img alt="pi" src="https://img.shields.io/badge/pi-cpu%20only-6E56CF">
   <img alt="aider" src="https://img.shields.io/badge/aider-cpu%20only-14B014">
+  <img alt="DeepSeek Harness" src="https://img.shields.io/badge/DeepSeek%20Harness-cpu%20only-4D6BFE">
+  <img alt="Antigravity" src="https://img.shields.io/badge/Antigravity-cpu%20only-4285F4">
 </p>
 
 <p align="center">
@@ -110,8 +112,8 @@ building from source is in [`docs/development.md`](docs/development.md).
 ## What you get
 
 - **Every agent, wherever it runs.** Claude Code, Codex, Opencode, Gemini,
-  Copilot, Cursor, pi and aider, inside Zellij or outside it, on this machine
-  or on hosts you reach over SSH.
+  Copilot, Cursor, pi, aider, DeepSeek Harness and Antigravity, inside Zellij
+  or outside it, on this machine or on hosts you reach over SSH.
 - **Nothing to install in the agents.** State comes from the process tree and
   the transcripts agents already write, so a new agent version never needs a
   new hook.
