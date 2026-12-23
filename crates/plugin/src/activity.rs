@@ -32,6 +32,9 @@ const AGENTS: &[&str] = &[
     "copilot",
     "cursor-agent",
     "pi",
+    "dsh",
+    "dsh-tui",
+    "antigravity",
     "amp",
     "droid",
     "goose",
@@ -93,7 +96,10 @@ impl Activity {
         // Whatever ran before is over: back at the prompt, or replaced.
         self.finish(pane, false, now);
         let at_prompt = at_prompt(argv);
-        let agent = argv.iter().any(|w| AGENTS.contains(&basename(w)));
+        let agent = argv.iter().any(|w| AGENTS.contains(&basename(w)))
+            || argv.first().is_some_and(|w| basename(w) == "dst")
+            || (argv.first().is_some_and(|w| basename(w) == "node")
+                && argv.get(1).is_some_and(|w| basename(w) == "dst"));
         let class = command::classify(&line);
         if at_prompt || agent || class == Class::Interactive {
             return;
@@ -339,6 +345,18 @@ mod tests {
             "nvim README.md",
             "claude --resume x",
             "node /opt/bin/codex",
+            "npx opencode",
+            "uvx aider",
+            "env X=1 claude",
+            "bash -c claude",
+            "sudo claude",
+            "mise exec -- claude",
+            "timeout 60 codex",
+            "node --require x claude",
+            "dst -- fix",
+            "node /opt/bin/dst -- fix",
+            "node /opt/bin/dsh tui",
+            "antigravity -i hi",
             "fish",
             "-zsh",
             "bash -l",
@@ -352,11 +370,14 @@ mod tests {
         a.command(1, &argv("make"), 0);
         a.command(1, &argv("nvim x"), 5);
         assert_eq!(a.ledger[0].label, "make");
-        // A script runs under its interpreter's name.
+        // A script runs under its interpreter's name, and `dst` as a later
+        // argument is still a command.
         for line in [
             "bash ./scripts/test.sh",
             "sh -c 'cargo test'",
             "bash -o vi run.sh",
+            "rsync -a src/ dst",
+            "node server.js",
         ] {
             a.command(2, &argv(line), 0);
             assert!(a.is_running(2), "{line:?}");
