@@ -6,6 +6,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-25
+
 ### Added
 
 - oh-my-pi (`omp`) is tracked as an agent: state from its session transcript,
@@ -191,7 +193,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `start_daemon` to launch the daemon from Zellij.
 - Release archives of the CLI for Linux and macOS, and the plugin wasm.
 
-[Unreleased]: https://github.com/dynamotn/zj-herdr/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/dynamotn/zj-herdr/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/dynamotn/zj-herdr/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/dynamotn/zj-herdr/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/dynamotn/zj-herdr/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/dynamotn/zj-herdr/compare/v0.3.2...v0.3.3
