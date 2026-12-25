@@ -1,5 +1,5 @@
 {"type":"title","v":1,"title":"Fixture session"}
 {"type":"session","version":3,"id":"s-approval","timestamp":"2026-12-25T06:00:00.000Z","cwd":"/work/omp-proj"}
 {"type":"message","message":{"role":"user","content":[{"type":"text","text":"read the secret"}]}}
-{"type":"message","message":{"role":"assistant","model":"DeepSeek-V4.1-Flash-1214","usage":{"input":30,"output":7,"cacheRead":300,"cacheWrite":9},"stopReason":"toolUse","content":[{"type":"toolCall","id":"call_2","name":"read","arguments":{"path":"notes/private.md"}}]}}
+{"type":"message","message":{"role":"assistant","provider":"fpt-ai-factory","model":"DeepSeek-V4.1-Flash-1214","usage":{"input":30,"output":7,"cacheRead":300,"cacheWrite":9},"contextSnapshot":{"promptTokens":250000},"stopReason":"toolUse","content":[{"type":"toolCall","id":"call_2","name":"read","arguments":{"path":"notes/private.md"}}]}}
 {"type":"custom","customType":"tool_approval_requested","data":{"toolCallId":"call_2","toolName":"read","approvalMode":"write","reason":"Restricted folder"}}

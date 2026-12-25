@@ -398,6 +398,8 @@ pub struct UsageCursor {
     pub tokens: Tokens,
     /// Model of the last real reply.
     pub model: Option<String>,
+    /// Provider of the last real reply, where the transcript names one.
+    pub provider: Option<String>,
     /// Prompt tokens of the last real reply: what the context holds.
     pub context: Option<u64>,
 }
@@ -412,6 +414,14 @@ pub fn context_percent(used: u64) -> u8 {
         .into_iter()
         .find(|w| used <= *w)
         .unwrap_or(CONTEXT_WINDOWS[1]);
+    context_percent_of(used, window)
+}
+
+/// Percent of a known context `window` that `used` prompt tokens fill.
+pub fn context_percent_of(used: u64, window: u64) -> u8 {
+    if window == 0 {
+        return 0;
+    }
     (used.saturating_mul(100) / window).min(100) as u8
 }
 
@@ -954,10 +964,19 @@ struct OmpUsage {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OmpContextSnapshot {
+    prompt_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct OmpUsageMessage {
     role: Option<String>,
+    provider: Option<String>,
     model: Option<String>,
     usage: Option<OmpUsage>,
+    context_snapshot: Option<OmpContextSnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -968,8 +987,8 @@ struct OmpUsageLine {
 }
 
 /// Sum `message.usage` over the `assistant` lines appended since the last
-/// call, and keep the last real reply's model. No context percent: the
-/// transcript records the prompt size but not the model's window.
+/// call, and keep the last real reply's model, provider and prompt size.
+/// The window comes from omp's model catalog, not from the transcript.
 pub fn omp_usage(path: &Path, cursor: &mut UsageCursor) -> std::io::Result<()> {
     advance_usage(path, cursor, |line, cursor| {
         let Ok(OmpUsageLine {
@@ -994,8 +1013,27 @@ pub fn omp_usage(path: &Path, cursor: &mut UsageCursor) -> std::io::Result<()> {
                 cache_write: u.cache_write,
             },
         );
-        if let Some(model) = m.model.filter(|m| !m.starts_with('<')) {
+        // An API error is a `<synthetic>` reply: it neither names the model
+        // nor fills the context.
+        if m.model.as_deref().is_some_and(|m| m.starts_with('<')) {
+            return;
+        }
+        cursor.context = m
+            .context_snapshot
+            .and_then(|c| c.prompt_tokens)
+            .or_else(|| {
+                Some(
+                    u.input
+                        .saturating_add(u.cache_read)
+                        .saturating_add(u.cache_write),
+                )
+                .filter(|&n| n > 0)
+            });
+        if let Some(model) = m.model {
             cursor.model = Some(model);
+        }
+        if let Some(provider) = m.provider.filter(|p| !p.is_empty()) {
+            cursor.provider = Some(provider);
         }
     })
 }
@@ -1710,10 +1748,31 @@ mod tests {
         omp_usage(&path, &mut cursor).unwrap();
         assert_eq!(cursor.tokens, tokens(11, 4, 6, 8));
         assert_eq!(cursor.model.as_deref(), Some("m1"));
-        assert_eq!(cursor.context, None);
+        assert_eq!(cursor.provider, None);
+        // Without contextSnapshot, the prompt is input plus cache tokens of
+        // the last real assistant message.
+        assert_eq!(cursor.context, Some(17));
         append(&path, &format!("{}\n", reply("m3", 5)));
         omp_usage(&path, &mut cursor).unwrap();
         assert_eq!(cursor.tokens, tokens(16, 6, 9, 12));
         assert_eq!(cursor.model.as_deref(), Some("m3"));
+
+        let with_snapshot = json!({"type":"message","message":{
+            "role":"assistant","provider":"fpt-ai-factory","model":"m4",
+            "usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0},
+            "contextSnapshot":{"promptTokens":125}}})
+        .to_string();
+        append(&path, &format!("{with_snapshot}\n"));
+        omp_usage(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.model.as_deref(), Some("m4"));
+        assert_eq!(cursor.provider.as_deref(), Some("fpt-ai-factory"));
+        assert_eq!(cursor.context, Some(125));
+    }
+
+    #[test]
+    fn context_percent_of_a_known_window() {
+        assert_eq!(context_percent_of(250_000, 1_000_000), 25);
+        assert_eq!(context_percent_of(2_000_000, 1_000_000), 100);
+        assert_eq!(context_percent_of(10, 0), 0);
     }
 }

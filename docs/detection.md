@@ -94,7 +94,9 @@ the last. Each line is parsed once, as it is appended; a transcript that is
 replaced or shrinks is summed again from the start. The same pass gives the `model` of the last real reply (an API error is not one) and `context`: the
 percent of the context window that reply's prompt filled (input plus cache
 reads and writes, against 200k tokens, or 1M once past 200k). oh-my-pi reports
-tokens and model from its assistant messages' `usage`, but no context percent.
+tokens and model from its assistant messages' `usage`; its `context` is
+`contextSnapshot.promptTokens` (or input plus cache tokens) over the model's
+`contextWindow` from `omp models <provider> --json`, looked up once per model.
 Codex and the other agents report no tokens, model or context.
 
 Only the shape of each entry is read, never message text, with these

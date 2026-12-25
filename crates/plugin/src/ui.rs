@@ -95,16 +95,28 @@ pub fn short_model(model: &str) -> String {
         .split('-')
         .filter(|p| !(p.len() == 8 && digits(p)))
         .collect();
-    match parts.split_first() {
-        Some((name, rest))
-            if !rest.is_empty()
-                && name.bytes().all(|b| b.is_ascii_alphabetic())
-                && rest.iter().all(|p| digits(p)) =>
+    if let Some((name, rest)) = parts.split_first() {
+        if !rest.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphabetic())
+            && rest.iter().all(|p| digits(p))
         {
-            format!("{name}{}", rest.join("."))
+            return format!("{name}{}", rest.join("."));
         }
-        _ => parts.join("-"),
+        // Non-Claude names with a dotted version second: DeepSeek-V4.1-Flash-1214
+        // becomes DeepSeek4.1 so it fits beside tokens and the context bar.
+        if let Some(version) = rest.first() {
+            let version = version
+                .strip_prefix(|c: char| c.is_ascii_alphabetic())
+                .unwrap_or(version);
+            if version.contains('.')
+                && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && version.chars().any(|c| c.is_ascii_digit())
+            {
+                return format!("{name}{version}");
+            }
+        }
     }
+    parts.join("-")
 }
 
 fn spinner(tick: u64) -> &'static str {
@@ -1209,6 +1221,8 @@ mod tests {
         assert_eq!(short_model("claude-sonnet-4-5-20250929"), "sonnet4.5");
         assert_eq!(short_model("claude-3-5-sonnet-20241022"), "3-5-sonnet");
         assert_eq!(short_model("gpt-5-codex"), "gpt-5-codex");
+        assert_eq!(short_model("DeepSeek-V4.1-Flash-1214"), "DeepSeek4.1");
+        assert_eq!(short_model("MiniMax-M2.5"), "MiniMax2.5");
     }
 
     #[test]

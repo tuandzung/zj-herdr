@@ -283,6 +283,10 @@ fn codex_unknown_cwd_has_no_opinion() {
         .is_none());
 }
 
+fn omp_detector(sessions: PathBuf) -> OmpDetector {
+    OmpDetector::with_window_lookup(sessions, |_, _| Some(1_000_000))
+}
+
 fn omp_tree() -> (tempfile::TempDir, OmpDetector) {
     let tmp = tempfile::tempdir().unwrap();
     install_omp(
@@ -299,7 +303,7 @@ fn omp_tree() -> (tempfile::TempDir, OmpDetector) {
         "turn-ended",
         T0 - 3600,
     );
-    let detector = OmpDetector::new(tmp.path().to_path_buf());
+    let detector = omp_detector(tmp.path().to_path_buf());
     (tmp, detector)
 }
 
@@ -319,7 +323,7 @@ fn omp_newest_session_for_cwd_decides_state_and_reports_tokens() {
         (20, 6, 200, 8)
     );
     assert_eq!(status.model.as_deref(), Some("DeepSeek-V4.1-Flash-1214"));
-    assert_eq!(status.context, None);
+    assert_eq!(status.context, Some(25));
 
     let working = detector
         .detect(&proc("omp", "/work/omp-proj", T0 + 30, 50.0))
@@ -338,7 +342,7 @@ fn omp_approval_request_blocks_and_ended_turn_is_idle() {
         "approval",
         T0,
     );
-    let detector = OmpDetector::new(tmp.path().to_path_buf());
+    let detector = omp_detector(tmp.path().to_path_buf());
     let status = detector
         .detect(&proc("omp", "/work/omp-proj", T0 + 30, 0.0))
         .unwrap();
@@ -353,19 +357,20 @@ fn omp_approval_request_blocks_and_ended_turn_is_idle() {
         "turn-ended",
         T0,
     );
-    let detector = OmpDetector::new(tmp.path().to_path_buf());
+    let detector = omp_detector(tmp.path().to_path_buf());
     let status = detector
         .detect(&proc("omp", "/work/omp-proj", T0 + 60, 0.0))
         .unwrap();
     assert_eq!(status.session_id.as_deref(), Some("s-turn-ended"));
     assert_eq!(status.state, AgentState::Idle);
     assert!(!status.error);
+    assert_eq!(status.context, Some(10));
 }
 
 #[test]
 fn omp_resume_flags_select_their_session() {
     let (tmp, _) = omp_tree();
-    let detector = || OmpDetector::new(tmp.path().to_path_buf());
+    let detector = || omp_detector(tmp.path().to_path_buf());
     let with = |args: Vec<String>| {
         let mut p = proc("omp", "/work/omp-proj", T0 + 30, 0.0);
         p.argv = args;
@@ -401,6 +406,24 @@ fn omp_resume_flags_select_their_session() {
             .as_deref(),
         Some("s-turn-ended")
     );
+}
+
+#[test]
+fn omp_unknown_model_window_leaves_context_unset() {
+    let tmp = tempfile::tempdir().unwrap();
+    install_omp(
+        tmp.path(),
+        "/work/omp-proj",
+        "2026-12-25T06-00-00-000Z_s-pending-tool.jsonl",
+        "pending-tool",
+        T0,
+    );
+    let detector = OmpDetector::with_window_lookup(tmp.path().to_path_buf(), |_, _| None);
+    let status = detector
+        .detect(&proc("omp", "/work/omp-proj", T0 + 30, 0.0))
+        .unwrap();
+    assert_eq!(status.model.as_deref(), Some("DeepSeek-V4.1-Flash-1214"));
+    assert_eq!(status.context, None);
 }
 
 #[test]

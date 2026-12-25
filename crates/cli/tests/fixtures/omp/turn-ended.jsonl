@@ -1,4 +1,4 @@
 {"type":"title","v":1,"title":"Fixture session"}
 {"type":"session","version":3,"id":"s-turn-ended","timestamp":"2026-12-25T06:00:00.000Z","cwd":"/work/omp-proj"}
 {"type":"message","message":{"role":"user","content":[{"type":"text","text":"explain this repo"}]}}
-{"type":"message","message":{"role":"assistant","model":"DeepSeek-V4.1-Flash-1214","usage":{"input":10,"output":5,"cacheRead":100,"cacheWrite":7,"totalTokens":122},"stopReason":"stop","content":[{"type":"text","text":"It is a rail."}]}}
+{"type":"message","message":{"role":"assistant","provider":"fpt-ai-factory","model":"DeepSeek-V4.1-Flash-1214","usage":{"input":10,"output":5,"cacheRead":100,"cacheWrite":7,"totalTokens":122},"contextSnapshot":{"promptTokens":100000},"stopReason":"stop","content":[{"type":"text","text":"It is a rail."}]}}
