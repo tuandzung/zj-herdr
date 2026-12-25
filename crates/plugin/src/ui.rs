@@ -77,6 +77,7 @@ pub fn mark(kind: &str) -> &str {
         "pi" => "✴",
         "dsh" => "❖",
         "antigravity" => "△",
+        "omp" => "✹",
         PANE_KIND => "$",
         other => match Class::from_kind(other) {
             Some(class) => class.mark(),
@@ -1657,6 +1658,7 @@ mod tests {
         assert_eq!(mark("dsh"), "❖");
         assert_eq!(mark("antigravity"), "△");
         assert_eq!(mark("zzz"), "zzz", "an unknown kind stands for itself");
+        assert_eq!(mark("omp"), "✹");
         assert_eq!(tab_color(AgentState::Working), GREEN);
         assert_eq!(tab_color(AgentState::Done), DIM);
         assert_eq!(tab_color(AgentState::Unknown), DIM);

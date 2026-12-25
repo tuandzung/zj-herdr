@@ -80,12 +80,20 @@ impl OpenCalls {
     fn latest(&self) -> Option<String> {
         self.0.last().map(|(_, desc)| desc.clone())
     }
+
+    fn desc(&self, id: &str) -> Option<String> {
+        self.0
+            .iter()
+            .find(|(open, _)| open == id)
+            .map(|(_, desc)| desc.clone())
+    }
 }
 
 /// Tool names whose command is worth showing: Claude's `Bash`, Codex's
 /// shell tools.
 const SHELL_TOOLS: &[&str] = &[
     "Bash",
+    "bash",
     "shell",
     "shell_command",
     "exec_command",
@@ -425,11 +433,14 @@ fn sub(a: &Tokens, b: &Tokens) -> Tokens {
     }
 }
 
-/// Bring `cursor` up to date with the end of the Claude transcript at
-/// `path`, summing `message.usage` over the `assistant` lines appended since
-/// the last call, each reply (`message.id`) once, at its latest usage. A trailing line without its newline is left for the next
+/// Append every complete line of `path` after the cursor's offset to
+/// `on_line`. A trailing line without its newline is left for the next
 /// call; a replaced or truncated file is read again from the start.
-pub fn claude_usage(path: &Path, cursor: &mut UsageCursor) -> std::io::Result<()> {
+fn advance_usage(
+    path: &Path,
+    cursor: &mut UsageCursor,
+    mut on_line: impl FnMut(&[u8], &mut UsageCursor),
+) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let file = File::open(path)?;
     let meta = file.metadata()?;
@@ -450,6 +461,15 @@ pub fn claude_usage(path: &Path, cursor: &mut UsageCursor) -> std::io::Result<()
             return Ok(());
         }
         cursor.offset += n as u64;
+        on_line(&line, cursor);
+    }
+}
+
+/// Bring `cursor` up to date with the end of the Claude transcript at
+/// `path`, summing `message.usage` over the `assistant` lines appended since
+/// the last call, each reply (`message.id`) once, at its latest usage.
+pub fn claude_usage(path: &Path, cursor: &mut UsageCursor) -> std::io::Result<()> {
+    advance_usage(path, cursor, |line, cursor| {
         let Ok(UsageLine {
             kind: Some(kind),
             message:
@@ -458,12 +478,12 @@ pub fn claude_usage(path: &Path, cursor: &mut UsageCursor) -> std::io::Result<()
                     model,
                     usage: Some(u),
                 }),
-        }) = serde_json::from_slice(&line)
+        }) = serde_json::from_slice(line)
         else {
-            continue;
+            return;
         };
         if kind != "assistant" {
-            continue;
+            return;
         }
         let reply = Tokens {
             input: u.input_tokens,
@@ -488,7 +508,7 @@ pub fn claude_usage(path: &Path, cursor: &mut UsageCursor) -> std::io::Result<()
             );
         }
         cursor.last = id.map(|id| (id, reply));
-    }
+    })
 }
 
 fn content_items(entry: &Value) -> &[Value] {
@@ -870,6 +890,213 @@ fn codex_turn_dyn(entries: &mut dyn Iterator<Item = Value>) -> Turn {
             last,
             pending: None,
             error: false,
+            tasks: vec![],
+        }
+    }
+}
+
+// -------------------------------------------------------------------- oh-my-pi
+
+/// All `*.jsonl` session transcripts under the omp sessions tree (one
+/// directory per cwd slug), most recently written first.
+pub fn omp_sessions(root: &Path) -> Vec<FileTimes> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        if dir.is_dir() {
+            found.extend(files_with_times(&dir, "jsonl"));
+        }
+    }
+    found.sort_by(|a, b| (b.modified, &b.path).cmp(&(a.modified, &a.path)));
+    found
+}
+
+/// `2026-12-25T06-40-52-807Z_01a2abee-...jsonl` ends in the session uuid.
+fn omp_id_from_name(path: &Path) -> String {
+    let stem = stem(path);
+    match stem.rsplit_once('_') {
+        Some((_, id)) if crate::agents::is_valid_session_id(id) => id.to_string(),
+        _ => stem,
+    }
+}
+
+/// Session id and cwd from the `session` record near the top of a transcript.
+pub fn omp_meta(path: &Path) -> Option<(String, Option<String>)> {
+    let reader = BufReader::new(File::open(path).ok()?);
+    for line in reader.lines().take(100) {
+        let v: Value = serde_json::from_str(&line.ok()?).ok()?;
+        if v["type"] == "session" {
+            let id = v["id"]
+                .as_str()
+                .filter(|id| crate::agents::is_valid_session_id(id))
+                .map(str::to_owned)
+                .unwrap_or_else(|| omp_id_from_name(path));
+            let cwd = v["cwd"].as_str().map(str::to_owned);
+            return Some((id, cwd));
+        }
+    }
+    None
+}
+
+/// The usage counts of one omp assistant message; every other field
+/// (message text included) is skipped by the parser.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OmpUsage {
+    #[serde(default)]
+    input: u64,
+    #[serde(default)]
+    output: u64,
+    #[serde(default)]
+    cache_read: u64,
+    #[serde(default)]
+    cache_write: u64,
+}
+
+#[derive(Deserialize)]
+struct OmpUsageMessage {
+    role: Option<String>,
+    model: Option<String>,
+    usage: Option<OmpUsage>,
+}
+
+#[derive(Deserialize)]
+struct OmpUsageLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    message: Option<OmpUsageMessage>,
+}
+
+/// Sum `message.usage` over the `assistant` lines appended since the last
+/// call, and keep the last real reply's model. No context percent: the
+/// transcript records the prompt size but not the model's window.
+pub fn omp_usage(path: &Path, cursor: &mut UsageCursor) -> std::io::Result<()> {
+    advance_usage(path, cursor, |line, cursor| {
+        let Ok(OmpUsageLine {
+            kind: Some(kind),
+            message: Some(m),
+        }) = serde_json::from_slice(line)
+        else {
+            return;
+        };
+        if kind != "message" || m.role.as_deref() != Some("assistant") {
+            return;
+        }
+        let Some(u) = m.usage else {
+            return;
+        };
+        cursor.tokens = add(
+            &cursor.tokens,
+            &Tokens {
+                input: u.input,
+                output: u.output,
+                cache_read: u.cache_read,
+                cache_write: u.cache_write,
+            },
+        );
+        if let Some(model) = m.model.filter(|m| !m.starts_with('<')) {
+            cursor.model = Some(model);
+        }
+    })
+}
+
+pub fn read_omp(path: &Path, session_id: String) -> Option<Transcript> {
+    let lines = tail_lines(path).ok()?;
+    let turn = omp_turn(parse_lines(&lines));
+    Some(Transcript {
+        path: path.to_path_buf(),
+        session_id,
+        modified: modified_secs(path)?,
+        last: turn.last,
+        pending: turn.pending,
+        error: turn.error,
+        tasks: turn.tasks,
+    })
+}
+
+pub fn omp_last_turn(entries: impl Iterator<Item = Value>) -> LastTurn {
+    omp_turn(entries).last
+}
+
+pub fn omp_turn(mut entries: impl Iterator<Item = Value>) -> Turn {
+    omp_turn_dyn(&mut entries)
+}
+
+fn omp_turn_dyn(entries: &mut dyn Iterator<Item = Value>) -> Turn {
+    let mut open = OpenCalls::default();
+    let mut last = LastTurn::Unknown;
+    let mut error = false;
+    // An approval request waiting for its answer: call id and what it asks to run.
+    let mut approval: Option<(String, String)> = None;
+    for entry in entries {
+        match entry["type"].as_str() {
+            Some("message") => {
+                let message = &entry["message"];
+                match message["role"].as_str() {
+                    Some("assistant") => {
+                        for item in content_items(&entry) {
+                            if item["type"] == "toolCall" {
+                                if let Some(id) = item["id"].as_str() {
+                                    let name = item["name"].as_str().unwrap_or("tool");
+                                    let command = args_command(&item["arguments"]);
+                                    open.open(id, describe_call(name, command.as_deref()));
+                                }
+                            }
+                        }
+                        error = message["stopReason"] == "error";
+                        last = if message["stopReason"] == "toolUse" {
+                            LastTurn::AwaitingReply
+                        } else {
+                            LastTurn::TurnEnded
+                        };
+                    }
+                    Some("toolResult") => {
+                        error = false;
+                        if let Some(id) = message["toolCallId"].as_str() {
+                            open.close(id);
+                            approval = approval.filter(|(call, _)| call != id);
+                        }
+                        last = LastTurn::AwaitingReply;
+                    }
+                    Some("user") => {
+                        error = false;
+                        open.clear();
+                        approval = None;
+                        last = LastTurn::AwaitingReply;
+                    }
+                    _ => {}
+                }
+            }
+            Some("custom") => match entry["customType"].as_str() {
+                Some("tool_approval_requested") => {
+                    let data = &entry["data"];
+                    let call = data["toolCallId"].as_str().unwrap_or_default();
+                    let desc = open.desc(call).unwrap_or_else(|| {
+                        describe_call(data["toolName"].as_str().unwrap_or("tool"), None)
+                    });
+                    approval = Some((call.to_string(), desc));
+                }
+                Some("tool_approval_resolved") => {
+                    let call = entry["data"]["toolCallId"].as_str().unwrap_or_default();
+                    approval = approval.filter(|(c, _)| c != call);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if approval.is_some() || !open.is_empty() {
+        Turn {
+            last: LastTurn::PendingTool,
+            pending: open.latest().or_else(|| approval.map(|(_, desc)| desc)),
+            error: false,
+            tasks: vec![],
+        }
+    } else {
+        Turn {
+            last,
+            pending: None,
+            error,
             tasks: vec![],
         }
     }
@@ -1330,5 +1557,163 @@ mod tests {
             codex_last_turn(entries.into_iter()),
             LastTurn::AwaitingReply
         );
+    }
+
+    fn omp_assistant(stop: &str, blocks: Value) -> Value {
+        json!({"type":"message","message":{"role":"assistant","stopReason":stop,"content":blocks}})
+    }
+
+    #[test]
+    fn omp_turn_tracks_pending_calls_and_results() {
+        let entries = vec![
+            json!({"type":"message","message":{"role":"user","content":"run it"}}),
+            omp_assistant(
+                "toolUse",
+                json!([{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"cargo test"}}]),
+            ),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":"c1"}}),
+        ];
+        let turn = omp_turn(entries[..2].iter().cloned());
+        assert_eq!(turn.last, LastTurn::PendingTool);
+        assert_eq!(turn.pending.as_deref(), Some("bash: cargo test"));
+        let turn = omp_turn(entries.into_iter());
+        assert_eq!(turn.last, LastTurn::AwaitingReply);
+        assert_eq!(turn.pending, None);
+        let done = json!({"type":"message","message":{"role":"assistant","stopReason":"stop","content":[]}});
+        assert_eq!(omp_last_turn([done].into_iter()), LastTurn::TurnEnded);
+    }
+
+    #[test]
+    fn omp_approval_request_blocks_and_resolves() {
+        let call = omp_assistant(
+            "toolUse",
+            json!([{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"rm x"}}]),
+        );
+        let requested = |id: &str| {
+            json!({"type":"custom","customType":"tool_approval_requested",
+                "data":{"toolCallId":id,"toolName":"bash"}})
+        };
+        let resolved = |id: &str| {
+            json!({"type":"custom","customType":"tool_approval_resolved",
+                "data":{"toolCallId":id}})
+        };
+        // The approval names a call not in the transcript: the tool name is shown.
+        let turn = omp_turn([requested("gone")].into_iter());
+        assert_eq!(turn.pending.as_deref(), Some("bash"));
+        // While unanswered the approval is pending.
+        let mut entries = vec![call.clone(), requested("c1")];
+        assert_eq!(
+            omp_turn(entries.clone().into_iter()).pending.as_deref(),
+            Some("bash: rm x")
+        );
+        // Resolving another call leaves it pending; resolving this one leaves the
+        // tool call itself pending until its result arrives.
+        entries.push(resolved("other"));
+        assert_eq!(
+            omp_last_turn(entries.clone().into_iter()),
+            LastTurn::PendingTool
+        );
+        entries.push(resolved("c1"));
+        assert_eq!(
+            omp_last_turn(entries.clone().into_iter()),
+            LastTurn::PendingTool
+        );
+        entries.push(json!({"type":"message","message":{"role":"toolResult","toolCallId":"c1"}}));
+        assert_eq!(omp_last_turn(entries.into_iter()), LastTurn::AwaitingReply);
+        // A fresh prompt abandons both the open call and the approval.
+        let turn = omp_turn(
+            vec![
+                call,
+                requested("c1"),
+                json!({"type":"message","message":{"role":"user","content":"never mind"}}),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(turn.last, LastTurn::AwaitingReply);
+        assert_eq!(turn.pending, None);
+    }
+
+    #[test]
+    fn omp_error_and_unknown_records() {
+        let error = json!({"type":"message","message":{"role":"assistant","stopReason":"error","content":[]}});
+        let turn = omp_turn([error.clone()].into_iter());
+        assert!(turn.error);
+        assert_eq!(turn.last, LastTurn::TurnEnded);
+        let prompt = json!({"type":"message","message":{"role":"user","content":"try again"}});
+        assert!(!omp_turn([error, prompt].into_iter()).error);
+        // Unrecognised record types, roles and tool results without a call id.
+        let turn = omp_turn(
+            vec![
+                json!({"type":"model_usage"}),
+                json!({"type":"message","message":{"role":"system"}}),
+                json!({"type":"message","message":{"role":"toolResult"}}),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(turn.last, LastTurn::AwaitingReply);
+    }
+
+    #[test]
+    fn omp_transcripts_are_found_by_their_session_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slug = tmp.path().join("-work-omp-proj");
+        fs::create_dir_all(slug.join("local")).unwrap();
+        let path = slug.join("2026-12-25T06-40-52-807Z_01a2abee-5447-765f-9311-80b00a88de57.jsonl");
+        fs::write(&path, "{\"type\":\"title\"}\n").unwrap();
+        fs::write(slug.join("local/0.log"), "log").unwrap();
+        fs::write(tmp.path().join("stray.jsonl"), "").unwrap();
+        assert_eq!(
+            omp_sessions(tmp.path())
+                .iter()
+                .map(|f| &f.path)
+                .collect::<Vec<_>>(),
+            [&path]
+        );
+
+        let serialized = omp_meta(&path);
+        assert_eq!(serialized, None);
+        fs::write(&path, "not json\n").unwrap();
+        assert_eq!(omp_meta(&path), None);
+        fs::write(&path, "{\"type\":\"session\",\"id\":\"s1\"}\n").unwrap();
+        assert_eq!(omp_meta(&path), Some(("s1".into(), None)));
+        fs::write(&path, "{\"type\":\"session\",\"id\":\"bad id\"}\n").unwrap();
+        assert_eq!(
+            omp_meta(&path),
+            Some(("01a2abee-5447-765f-9311-80b00a88de57".into(), None))
+        );
+        assert_eq!(omp_meta(&slug.join("missing.jsonl")), None);
+        assert!(omp_sessions(&tmp.path().join("missing")).is_empty());
+        assert_eq!(omp_id_from_name(Path::new("/x/plain.jsonl")), "plain");
+    }
+
+    #[test]
+    fn omp_usage_sums_assistant_messages_and_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.jsonl");
+        let reply = |model: &str, input: u64| {
+            json!({"type":"message","message":{"role":"assistant","model":model,
+                "usage":{"input":input,"output":2,"cacheRead":3,"cacheWrite":4}}})
+            .to_string()
+        };
+        append(
+            &path,
+            &format!(
+                "{}\n{}\n{}\n{}\n{}\nnot json\n",
+                reply("m1", 10),
+                json!({"type":"model_usage","usage":{"input":999}}),
+                json!({"type":"message","message":{"role":"user"}}),
+                json!({"type":"message","message":{"role":"assistant","model":"m2"}}),
+                reply("<synthetic>", 1),
+            ),
+        );
+        let mut cursor = UsageCursor::default();
+        omp_usage(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.tokens, tokens(11, 4, 6, 8));
+        assert_eq!(cursor.model.as_deref(), Some("m1"));
+        assert_eq!(cursor.context, None);
+        append(&path, &format!("{}\n", reply("m3", 5)));
+        omp_usage(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.tokens, tokens(16, 6, 9, 12));
+        assert_eq!(cursor.model.as_deref(), Some("m3"));
     }
 }

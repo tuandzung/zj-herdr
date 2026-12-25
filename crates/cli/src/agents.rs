@@ -45,6 +45,11 @@ pub const KNOWN_AGENTS: &[AgentSpec] = &[
         resume: None,
     },
     AgentSpec {
+        kind: "omp",
+        names: &["omp"],
+        resume: Some(&["omp", "--resume", "{id}"]),
+    },
+    AgentSpec {
         kind: "pi",
         names: &["pi"],
         resume: None,
@@ -409,12 +414,12 @@ pub fn is_machinery(spec: &AgentSpec, argv: &[String], cwd: Option<&Path>) -> bo
     }
 }
 
-/// Whether the process is a headless one-shot run (`claude -p`,
+/// Whether the process is a headless one-shot run (`claude -p`, `omp -p`,
 /// `antigravity -p`/`--print`/`--prompt`, `dsh headless`, `dst -p`/`run`),
 /// which answers one prompt and exits rather than running a session.
 pub fn is_one_shot(spec: &AgentSpec, argv: &[String]) -> bool {
     match spec.kind {
-        "claude" => {
+        "claude" | "omp" => {
             // `argv[0]` may be retitled (`"claude bg-spare"`); the flags follow it.
             let mut words = argv
                 .first()
@@ -502,6 +507,12 @@ mod tests {
             identify("codex", Some("/usr/bin/codex"), &[]).unwrap().kind,
             "codex"
         );
+        assert_eq!(
+            identify("omp", Some("/home/u/.local/bin/omp"), &argv(&["omp"]))
+                .unwrap()
+                .kind,
+            "omp"
+        );
     }
 
     #[test]
@@ -578,6 +589,10 @@ mod tests {
             spec("aider").unwrap(),
             &argv(&["aider", "-p"])
         ));
+        let omp = spec("omp").unwrap();
+        assert!(is_one_shot(omp, &argv(&["omp", "-p", "hi"])));
+        assert!(is_one_shot(omp, &argv(&["omp", "--print", "hi"])));
+        assert!(!is_one_shot(omp, &argv(&["omp", "--mode", "json"])));
     }
 
     #[test]
@@ -640,6 +655,10 @@ mod tests {
         assert_eq!(
             resume_command("codex", "r1").unwrap(),
             argv(&["codex", "resume", "r1"])
+        );
+        assert_eq!(
+            resume_command("omp", "01a2abee-5447-765f-9311-80b00a88de57").unwrap(),
+            argv(&["omp", "--resume", "01a2abee-5447-765f-9311-80b00a88de57"])
         );
         assert!(resume_command("aider", "x").is_none());
     }

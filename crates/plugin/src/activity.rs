@@ -35,6 +35,7 @@ const AGENTS: &[&str] = &[
     "dsh",
     "dsh-tui",
     "antigravity",
+    "omp",
     "amp",
     "droid",
     "goose",

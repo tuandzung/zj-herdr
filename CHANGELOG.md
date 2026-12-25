@@ -10,6 +10,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Process-signal detection (`working`, `idle`, `done`) for DeepSeek Harness
   (`dsh`, `dst`, `dsh-tui`) and the Antigravity CLI (`antigravity`).
+- oh-my-pi (`omp`) is tracked as an agent: state from its session transcript,
+  including `blocked` on a pending tool call or approval, with session id,
+  resume (`omp --resume <id>`), token totals and model.
 
 ## [0.3.5] - 2026-11-13
 
