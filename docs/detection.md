@@ -1,9 +1,10 @@
 # How detection works
 
 `zj-herdr scan` looks for processes of known agents (`claude`, `codex`,
-`opencode`, `gemini`, `copilot`, `cursor-agent`, `pi`, `aider`; the table is
-`crates/cli/src/agents.rs`), reads `ZELLIJ_SESSION_NAME` and `ZELLIJ_PANE_ID`
-from the process environment (or its nearest ancestor's) to find the pane,
+`opencode`, `gemini`, `copilot`, `cursor-agent`, `omp`, `pi`, `aider`; the
+table is `crates/cli/src/agents.rs`), reads `ZELLIJ_SESSION_NAME` and
+`ZELLIJ_PANE_ID` from the process environment (or its nearest ancestor's) to
+find the pane,
 and derives a state. A process counts as an agent when its name, its
 executable or its first argument is a known name, including a versioned
 binary (`.../claude/versions/2.1.3`) and a script run by an interpreter
@@ -18,9 +19,9 @@ What is not listed:
   directory. A claimed `bg-spare` is a background session and is listed
   outside Zellij, whatever pane variables it inherited from the daemon; so is
   any session that runs under a `bg-pty-host`.
-- Headless one-shot runs (`claude -p`/`--print`, as hooks and plugins start
-  them), whatever other flags they carry. Headless sessions started without
-  `-p` (`--input-format stream-json`) are listed.
+- Headless one-shot runs (`claude -p`/`--print` and `omp -p`/`--print`, as
+  hooks and plugins start them), whatever other flags they carry. Headless
+  sessions started without `-p` (`--input-format stream-json`) are listed.
 - Claude runs allowed no tools (`--tools=` or `--tools ""`): helpers that
   plugins drive over the SDK.
 - A process of an agent's own kind directly below a script launcher of that
@@ -61,6 +62,12 @@ Transcripts read:
   is honoured; `codex resume <id>` picks that one). Besides a pending tool
   call, an approval request (a command or a patch) that has no answer counts
   as `blocked`.
+- oh-my-pi (`omp`): the newest `~/.omp/agent/sessions/*/*.jsonl` whose
+  `session` record gives the process cwd (`$PI_CODING_AGENT_DIR` is honoured;
+  `--resume`, `-r` and `--session` pick that session). Besides a pending tool
+  call, a `tool_approval_requested` event with no `tool_approval_resolved`
+  counts as `blocked`. A `stopReason` of `aborted` ends the turn; `error`
+  ends it with `error`.
 - Other agents: CPU only, so they show `working` or `idle`, never `blocked`.
 
 Only the last 256 KiB of a transcript is read for state, so a background
@@ -72,20 +79,20 @@ transcript's `assistant` entries, each reply once. Claude Code writes a reply
 as one entry per content block, each carrying the reply's whole usage, so
 consecutive entries with the same `message.id` count as one, at the usage of
 the last. Each line is parsed once, as it is appended; a transcript that is
-replaced or shrinks is summed again from the start. The same pass gives the
-`model` of the last real reply (an API error is not one) and `context`: the
+replaced or shrinks is summed again from the start. The same pass gives the `model` of the last real reply (an API error is not one) and `context`: the
 percent of the context window that reply's prompt filled (input plus cache
-reads and writes, against 200k tokens, or 1M once past 200k). Codex and the
-other agents report no tokens, model or context.
+reads and writes, against 200k tokens, or 1M once past 200k). oh-my-pi reports
+tokens and model from its assistant messages' `usage`, but no context percent.
+Codex and the other agents report no tokens, model or context.
 
 Only the shape of each entry is read, never message text, with these
 exceptions, each sent as one line of at most 60 characters:
 
 - For a `blocked` agent, the name of the tool call it waits on and, for a
-  shell tool (Claude `Bash`, Codex `shell`/`exec_command` and the like), its
-  command, or the command of a Codex approval request. That is `waiting`,
-  absent in other states, shown by the plugin under the agent as `↳ Bash:
-  cargo test`.
+  shell tool (Claude `Bash`, Codex `shell`/`exec_command`, omp `bash` and the
+  like), its command, or the command of a Codex approval request. That is
+  `waiting`, absent in other states, shown by the plugin under the agent as
+  `↳ Bash: cargo test`.
 - For Claude, the background tasks (`tasks`): the command of a `Bash` call
   run in the background, or the description of an `Agent`/`Task` call that
   runs async, and how each ended, from the `<task-notification>` that Claude

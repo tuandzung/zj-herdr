@@ -552,6 +552,142 @@ impl Detector for CodexDetector {
     }
 }
 
+/// oh-my-pi: the `<sessions>/<cwd-slug>/*.jsonl` recorded for the process's
+/// cwd, shared out between concurrent omp processes by [`assign_transcripts`].
+pub struct OmpDetector {
+    pub sessions: PathBuf,
+    /// First lines of a transcript never change, so read them once per file.
+    meta: Mutex<HashMap<PathBuf, RolloutMeta>>,
+    /// Transcript per pid from the last [`Detector::prepare`]; `None` means
+    /// the process was considered and given none.
+    assigned: Mutex<HashMap<u32, Option<PathBuf>>>,
+    /// Token totals read so far, per transcript in use.
+    usage: Mutex<HashMap<PathBuf, UsageCursor>>,
+}
+
+impl OmpDetector {
+    pub fn new(sessions: PathBuf) -> Self {
+        OmpDetector {
+            sessions,
+            meta: Mutex::new(HashMap::new()),
+            assigned: Mutex::new(HashMap::new()),
+            usage: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn meta(&self, path: &Path) -> Option<RolloutMeta> {
+        let mut cache = lock(&self.meta);
+        if let Some(meta) = cache.get(path) {
+            return Some(meta.clone());
+        }
+        // Only successes are cached: a transcript caught before its
+        // `session` record is complete is read again on the next scan.
+        let meta = transcript::omp_meta(path)?;
+        cache.insert(path.to_path_buf(), meta.clone());
+        Some(meta)
+    }
+
+    /// Session id from `--resume`, `-r` or `--session` in argv.
+    fn resumed(proc: &ProcInfo) -> Option<&str> {
+        flag_value(&proc.argv, &["--resume", "-r", "--session"])
+    }
+
+    fn assign(&self, procs: &[&ProcInfo]) -> HashMap<u32, Option<PathBuf>> {
+        let mut out: HashMap<u32, Option<PathBuf>> = procs.iter().map(|p| (p.pid, None)).collect();
+        if procs.is_empty() {
+            return out;
+        }
+        let sessions: Vec<(FileTimes, RolloutMeta)> = transcript::omp_sessions(&self.sessions)
+            .into_iter()
+            .filter_map(|f| {
+                let meta = self.meta(&f.path)?;
+                Some((f, meta))
+            })
+            .collect();
+        let mut by_cwd: HashMap<String, Vec<Claimant>> = HashMap::new();
+        for proc in procs {
+            let Some(cwd) = proc.cwd.as_deref() else {
+                continue;
+            };
+            let explicit = Self::resumed(proc).and_then(|want| {
+                sessions
+                    .iter()
+                    .find(|(f, (id, _))| id == want || f.path == Path::new(want))
+                    .map(|(f, _)| f.path.clone())
+            });
+            by_cwd
+                .entry(cwd.to_string_lossy().into_owned())
+                .or_default()
+                .push(Claimant {
+                    pid: proc.pid,
+                    start_time: proc.start_time,
+                    explicit,
+                });
+        }
+        for (cwd, claimants) in by_cwd {
+            let files: Vec<FileTimes> = sessions
+                .iter()
+                .filter(|(f, (_, rec_cwd))| {
+                    rec_cwd.as_deref() == Some(cwd.as_str())
+                        || claimants
+                            .iter()
+                            .any(|c| c.explicit.as_ref() == Some(&f.path))
+                })
+                .map(|(f, _)| f.clone())
+                .collect();
+            for (pid, path) in assign_transcripts(&claimants, &files) {
+                out.insert(pid, Some(path));
+            }
+        }
+        out
+    }
+
+    fn session_path(&self, proc: &ProcInfo) -> Option<PathBuf> {
+        let mut assigned = lock(&self.assigned);
+        if !assigned.contains_key(&proc.pid) {
+            // Not seen by `prepare` (a one-off call): judge it on its own.
+            let alone = self.assign(&[proc]);
+            assigned.extend(alone);
+        }
+        assigned.get(&proc.pid).cloned().flatten()
+    }
+
+    /// Token totals and model of the transcript at `path`, reading only what
+    /// was appended since the last scan.
+    fn usage(&self, path: &Path) -> Option<UsageCursor> {
+        let mut usage = lock(&self.usage);
+        let cursor = usage.entry(path.to_path_buf()).or_default();
+        transcript::omp_usage(path, cursor).ok()?;
+        Some(cursor.clone())
+    }
+}
+
+impl Detector for OmpDetector {
+    fn kind(&self) -> &'static str {
+        "omp"
+    }
+
+    fn prepare(&self, procs: &[&ProcInfo]) {
+        let fresh = self.assign(procs);
+        let in_use = |path: &Path| fresh.values().flatten().any(|p| p == path);
+        lock(&self.usage).retain(|path, _| in_use(path));
+        *lock(&self.assigned) = fresh;
+    }
+
+    fn detect(&self, proc: &ProcInfo) -> Option<AgentStatus> {
+        let path = self.session_path(proc)?;
+        let (id, _) = self.meta(&path)?;
+        let transcript = transcript::read_omp(&path, id)?;
+        let usage = self.usage(&path);
+        let usage = usage.as_ref();
+        Some(AgentStatus {
+            tokens: usage.map(|u| u.tokens).filter(|t| t.total() > 0),
+            model: usage.and_then(|u| u.model.clone()),
+            ..status(proc, transcript)
+        })
+    }
+}
+
 /// Declares the detector of a family that has no transcript reader yet.
 macro_rules! signal_detector {
     ($($(#[$doc:meta])* $name:ident => $kind:literal;)*) => {$(
@@ -592,10 +728,13 @@ pub struct Roots {
     /// Claude Code's per-process `<pid>.json` files, beside `projects`.
     pub claude_sessions: Option<PathBuf>,
     pub codex_sessions: Option<PathBuf>,
+    /// oh-my-pi's `sessions` tree.
+    pub omp_sessions: Option<PathBuf>,
 }
 
 impl Roots {
-    /// Honours `CLAUDE_CONFIG_DIR` and `CODEX_HOME` like the agents do.
+    /// Honours `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`
+    /// like the agents do.
     pub fn from_env() -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let dir = |var: &str, default: &str| {
@@ -608,6 +747,7 @@ impl Roots {
             claude_projects: claude.as_ref().map(|d| d.join("projects")),
             claude_sessions: claude.map(|d| d.join("sessions")),
             codex_sessions: dir("CODEX_HOME", ".codex").map(|d| d.join("sessions")),
+            omp_sessions: dir("PI_CODING_AGENT_DIR", ".omp/agent").map(|d| d.join("sessions")),
         }
     }
 
@@ -622,6 +762,9 @@ impl Roots {
         }
         if let Some(s) = &self.codex_sessions {
             out.push(Box::new(CodexDetector::new(s.clone())));
+        }
+        if let Some(s) = &self.omp_sessions {
+            out.push(Box::new(OmpDetector::new(s.clone())));
         }
         out.push(Box::new(OpencodeDetector));
         out.push(Box::new(GeminiDetector));
@@ -681,6 +824,7 @@ mod tests {
             claude_projects: Some("/p".into()),
             claude_sessions: Some("/c".into()),
             codex_sessions: Some("/s".into()),
+            omp_sessions: Some("/o".into()),
         };
         let detectors = roots.detectors();
         for spec in KNOWN_AGENTS {
@@ -849,6 +993,34 @@ mod tests {
         let det = CodexDetector::new(tmp.path().to_path_buf());
         let mut proc = claude_proc(None);
         proc.spec = crate::agents::spec("codex").unwrap();
+        assert_eq!(det.assign(&[&proc]), HashMap::from([(77, None)]));
+    }
+
+    #[test]
+    fn omp_meta_is_read_again_until_the_session_record_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("2026-12-25T00-00-00-000Z_s1.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"title\"}\n{\"type\":\"session\",\"id\":\"s1\",",
+        )
+        .unwrap();
+        let omp = OmpDetector::new(dir.path().into());
+        assert_eq!(omp.meta(&path), None);
+        std::fs::write(
+            &path,
+            "{\"type\":\"title\"}\n{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/w\"}\n",
+        )
+        .unwrap();
+        assert_eq!(omp.meta(&path), Some(("s1".into(), Some("/w".into()))));
+    }
+
+    #[test]
+    fn an_omp_without_a_cwd_is_given_no_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let det = OmpDetector::new(tmp.path().to_path_buf());
+        let mut proc = claude_proc(None);
+        proc.spec = crate::agents::spec("omp").unwrap();
         assert_eq!(det.assign(&[&proc]), HashMap::from([(77, None)]));
     }
 

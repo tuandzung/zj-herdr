@@ -32,6 +32,7 @@ const AGENTS: &[&str] = &[
     "copilot",
     "cursor-agent",
     "pi",
+    "omp",
     "amp",
     "droid",
     "goose",

@@ -45,6 +45,11 @@ pub const KNOWN_AGENTS: &[AgentSpec] = &[
         resume: None,
     },
     AgentSpec {
+        kind: "omp",
+        names: &["omp"],
+        resume: Some(&["omp", "--resume", "{id}"]),
+    },
+    AgentSpec {
         kind: "pi",
         names: &["pi"],
         resume: None,
@@ -193,10 +198,10 @@ pub fn is_machinery(spec: &AgentSpec, argv: &[String], cwd: Option<&Path>) -> bo
     }
 }
 
-/// Whether the process is a headless one-shot run (`claude -p ...`), as
-/// hooks and plugins start: it answers one prompt and exits within seconds,
-/// so it is no agent to watch. Long-lived headless sessions
-/// (`--input-format stream-json`) are agents and are kept.
+/// Whether the process is a headless one-shot run (`claude -p ...`,
+/// `omp -p ...`), as hooks and plugins start: it answers one prompt and
+/// exits within seconds, so it is no agent to watch. Long-lived headless
+/// sessions (`--input-format stream-json`) are agents and are kept.
 pub fn is_one_shot(spec: &AgentSpec, argv: &[String]) -> bool {
     // `argv[0]` may be retitled (`"claude bg-spare"`); the flags follow it.
     let mut words = argv
@@ -205,7 +210,7 @@ pub fn is_one_shot(spec: &AgentSpec, argv: &[String]) -> bool {
         .flat_map(|a| a.split_whitespace())
         .skip(1)
         .chain(argv.iter().skip(1).map(String::as_str));
-    spec.kind == "claude" && words.any(|w| w == "-p" || w == "--print")
+    matches!(spec.kind, "claude" | "omp") && words.any(|w| w == "-p" || w == "--print")
 }
 
 /// Whether the process is a Claude run allowed no tools at all
@@ -279,6 +284,12 @@ mod tests {
         assert_eq!(
             identify("codex", Some("/usr/bin/codex"), &[]).unwrap().kind,
             "codex"
+        );
+        assert_eq!(
+            identify("omp", Some("/home/u/.local/bin/omp"), &argv(&["omp"]))
+                .unwrap()
+                .kind,
+            "omp"
         );
     }
 
@@ -356,6 +367,10 @@ mod tests {
             spec("aider").unwrap(),
             &argv(&["aider", "-p"])
         ));
+        let omp = spec("omp").unwrap();
+        assert!(is_one_shot(omp, &argv(&["omp", "-p", "hi"])));
+        assert!(is_one_shot(omp, &argv(&["omp", "--print", "hi"])));
+        assert!(!is_one_shot(omp, &argv(&["omp", "--mode", "json"])));
     }
 
     #[test]
@@ -418,6 +433,10 @@ mod tests {
         assert_eq!(
             resume_command("codex", "r1").unwrap(),
             argv(&["codex", "resume", "r1"])
+        );
+        assert_eq!(
+            resume_command("omp", "01a2abee-5447-765f-9311-80b00a88de57").unwrap(),
+            argv(&["omp", "--resume", "01a2abee-5447-765f-9311-80b00a88de57"])
         );
         assert!(resume_command("aider", "x").is_none());
     }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use zj_herdr::agents;
-use zj_herdr::detect::{self, AiderDetector, ClaudeDetector, CodexDetector, Detector};
+use zj_herdr::detect::{self, AiderDetector, ClaudeDetector, CodexDetector, Detector, OmpDetector};
 use zj_herdr::procs::{ProcInfo, RawProc};
 use zj_herdr::scan::Scanner;
 use zj_herdr::transcript::claude_slug;
@@ -49,6 +49,16 @@ fn install_codex(sessions: &Path, name: &str, mtime: u64) {
     let dest = dir.join(name);
     fs::copy(fixture(&format!("codex/{name}")), &dest).unwrap();
     set_mtime(&dest, mtime);
+}
+
+/// Copy an omp fixture into `<sessions>/<cwd-slug>/<file name>`.
+fn install_omp(sessions: &Path, cwd: &str, name: &str, fixture_name: &str, mtime: u64) -> PathBuf {
+    let dir = sessions.join(cwd.replace('/', "-"));
+    fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join(name);
+    fs::copy(fixture(&format!("omp/{fixture_name}.jsonl")), &dest).unwrap();
+    set_mtime(&dest, mtime);
+    dest
 }
 
 fn proc(kind: &str, cwd: &str, sampled_at: u64, cpu: f32) -> ProcInfo {
@@ -268,6 +278,148 @@ fn codex_unknown_cwd_has_no_opinion() {
     assert!(detector
         .detect(&proc("codex", "/work/unknown", T0, 0.0))
         .is_none());
+}
+
+fn omp_tree() -> (tempfile::TempDir, OmpDetector) {
+    let tmp = tempfile::tempdir().unwrap();
+    install_omp(
+        tmp.path(),
+        "/work/omp-proj",
+        "2026-12-25T06-00-00-000Z_s-pending-tool.jsonl",
+        "pending-tool",
+        T0,
+    );
+    install_omp(
+        tmp.path(),
+        "/work/omp-proj",
+        "2026-12-25T05-00-00-000Z_s-turn-ended.jsonl",
+        "turn-ended",
+        T0 - 3600,
+    );
+    let detector = OmpDetector::new(tmp.path().to_path_buf());
+    (tmp, detector)
+}
+
+#[test]
+fn omp_newest_session_for_cwd_decides_state_and_reports_tokens() {
+    let (_tmp, detector) = omp_tree();
+    let status = detector
+        .detect(&proc("omp", "/work/omp-proj", T0 + 30, 0.0))
+        .unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("s-pending-tool"));
+    assert_eq!(status.state, AgentState::Blocked);
+    assert_eq!(status.waiting.as_deref(), Some("bash: cargo test"));
+    assert_eq!(status.last_activity, Some(T0));
+    let used = status.tokens.unwrap();
+    assert_eq!(
+        (used.input, used.output, used.cache_read, used.cache_write),
+        (20, 6, 200, 8)
+    );
+    assert_eq!(status.model.as_deref(), Some("DeepSeek-V4.1-Flash-1214"));
+    assert_eq!(status.context, None);
+
+    let working = detector
+        .detect(&proc("omp", "/work/omp-proj", T0 + 30, 50.0))
+        .unwrap();
+    assert_eq!(working.state, AgentState::Working);
+    assert_eq!(working.waiting, None);
+}
+
+#[test]
+fn omp_approval_request_blocks_and_ended_turn_is_idle() {
+    let tmp = tempfile::tempdir().unwrap();
+    install_omp(
+        tmp.path(),
+        "/work/omp-proj",
+        "2026-12-25T06-00-00-000Z_s-approval.jsonl",
+        "approval",
+        T0,
+    );
+    let detector = OmpDetector::new(tmp.path().to_path_buf());
+    let status = detector
+        .detect(&proc("omp", "/work/omp-proj", T0 + 30, 0.0))
+        .unwrap();
+    assert_eq!(status.state, AgentState::Blocked);
+    assert_eq!(status.waiting.as_deref(), Some("read"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    install_omp(
+        tmp.path(),
+        "/work/omp-proj",
+        "2026-12-25T06-00-00-000Z_s-turn-ended.jsonl",
+        "turn-ended",
+        T0,
+    );
+    let detector = OmpDetector::new(tmp.path().to_path_buf());
+    let status = detector
+        .detect(&proc("omp", "/work/omp-proj", T0 + 60, 0.0))
+        .unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("s-turn-ended"));
+    assert_eq!(status.state, AgentState::Idle);
+    assert!(!status.error);
+}
+
+#[test]
+fn omp_resume_flags_select_their_session() {
+    let (tmp, _) = omp_tree();
+    let detector = || OmpDetector::new(tmp.path().to_path_buf());
+    let with = |args: Vec<String>| {
+        let mut p = proc("omp", "/work/omp-proj", T0 + 30, 0.0);
+        p.argv = args;
+        p
+    };
+    let status = detector()
+        .detect(&with(vec![
+            "omp".into(),
+            "-r".into(),
+            "s-turn-ended".into(),
+        ]))
+        .unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("s-turn-ended"));
+    assert_eq!(status.state, AgentState::Idle);
+
+    let path = tmp
+        .path()
+        .join("-work-omp-proj/2026-12-25T05-00-00-000Z_s-turn-ended.jsonl");
+    let status = detector()
+        .detect(&with(vec![
+            "omp".into(),
+            "--session".into(),
+            path.to_string_lossy().into_owned(),
+        ]))
+        .unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("s-turn-ended"));
+
+    assert_eq!(
+        detector()
+            .detect(&with(vec!["omp".into(), "--resume=s-turn-ended".into()]))
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("s-turn-ended")
+    );
+}
+
+#[test]
+fn omp_unknown_cwd_has_no_opinion() {
+    let (_tmp, detector) = omp_tree();
+    assert!(detector
+        .detect(&proc("omp", "/work/unknown", T0, 0.0))
+        .is_none());
+}
+
+#[test]
+fn omp_prepare_shares_sessions_and_prunes_usage() {
+    let (_tmp, detector) = omp_tree();
+    let p = proc("omp", "/work/omp-proj", T0 + 30, 0.0);
+    Detector::prepare(&detector, &[&p]);
+    assert_eq!(detector.detect(&p).unwrap().state, AgentState::Blocked);
+    // A scan with no omp processes drops the cached usage but keeps the detector usable.
+    Detector::prepare(&detector, &[]);
+    assert_eq!(
+        detector.detect(&p).unwrap().session_id.as_deref(),
+        Some("s-pending-tool")
+    );
 }
 
 #[test]
