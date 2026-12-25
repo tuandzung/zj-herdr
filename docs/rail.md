@@ -25,14 +25,14 @@ delivery. How it builds the tree is in [rail-internals.md](rail-internals.md).
     (`◆` blocked, a spinning `⠋` working, `○` idle, dim `○` idle and seen,
     `✗` idle with its last turn ended on an API error, `✓` exited, `?`
     unknown), its kind as a mark (`✳` claude, `❉` codex, `✺` opencode, `✦`
-    gemini, `✴` pi; other kinds by name), the project (its directory) in
-    bold, and the time in that state (`14s`, `2m`, `3h`) flush right. The
-    second keeps what fits of the session's token total (`4.8M`), how full
-    its context window is (`■■■□□ 62%`, `!` past 75%, `⚠` past 90%), the
-    model (`opus5.5`) and the place (`#12`, `pid N` or `ssh:host`), in that
-    order of priority. It is left out for an agent in a local pane when
-    there is no model, token or context figure to show. A blocked agent adds
-    `↳ <what it waits on>`.
+    gemini, `✴` pi, `❖` dsh, `△` antigravity; other kinds by name), the
+    project (its directory) in bold, and the time in that state (`14s`,
+    `2m`, `3h`) flush right. The second keeps what fits of the session's
+    token total (`4.8M`), how full its context window is (`■■■□□ 62%`, `!`
+    past 75%, `⚠` past 90%), the model (`opus5.5`) and the place (`#12`,
+    `pid N` or `ssh:host`), in that order of priority. It is left out for an
+    agent in a local pane when there is no model, token or context figure to
+    show. A blocked agent adds `↳ <what it waits on>`.
   - Work an agent runs in the background (Claude's background shells and
     subagents) hangs under it on a `┊`: a spinner with its age while it
     runs (a steady `▸` for a dev server), then `●` done, `✗` failed or `○`
