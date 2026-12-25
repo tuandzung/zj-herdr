@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use zj_herdr_core::{command, AgentState, Task, TaskState, Tokens};
@@ -552,6 +553,8 @@ impl Detector for CodexDetector {
     }
 }
 
+type WindowLookup = Box<dyn Fn(&str, &str) -> Option<u64> + Send + Sync>;
+
 /// oh-my-pi: the `<sessions>/<cwd-slug>/*.jsonl` recorded for the process's
 /// cwd, shared out between concurrent omp processes by [`assign_transcripts`].
 pub struct OmpDetector {
@@ -563,15 +566,27 @@ pub struct OmpDetector {
     assigned: Mutex<HashMap<u32, Option<PathBuf>>>,
     /// Token totals read so far, per transcript in use.
     usage: Mutex<HashMap<PathBuf, UsageCursor>>,
+    /// Context window of each `(provider, model)`, looked up once.
+    windows: Mutex<HashMap<(String, String), Option<u64>>>,
+    window_lookup: WindowLookup,
 }
 
 impl OmpDetector {
     pub fn new(sessions: PathBuf) -> Self {
+        Self::with_window_lookup(sessions, omp_catalog_window)
+    }
+
+    pub fn with_window_lookup(
+        sessions: PathBuf,
+        window_lookup: impl Fn(&str, &str) -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
         OmpDetector {
             sessions,
             meta: Mutex::new(HashMap::new()),
             assigned: Mutex::new(HashMap::new()),
             usage: Mutex::new(HashMap::new()),
+            windows: Mutex::new(HashMap::new()),
+            window_lookup: Box::new(window_lookup),
         }
     }
 
@@ -660,6 +675,45 @@ impl OmpDetector {
         transcript::omp_usage(path, cursor).ok()?;
         Some(cursor.clone())
     }
+
+    fn window(&self, provider: &str, model: &str) -> Option<u64> {
+        let key = (provider.to_string(), model.to_string());
+        if let Some(window) = lock(&self.windows).get(&key) {
+            return *window;
+        }
+        let window = (self.window_lookup)(provider, model);
+        lock(&self.windows).insert(key, window);
+        window
+    }
+}
+
+/// Ask `omp models <provider> --json` for the model's context window. The
+/// answer is cached per model, so omp is started only when a new model
+/// appears; if omp is missing or fails the agent simply shows no context.
+fn omp_catalog_window(provider: &str, model: &str) -> Option<u64> {
+    let out = Command::new("omp")
+        .args(["models", provider, "--json"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    catalog_context_window(&String::from_utf8(out.stdout).ok()?, provider, model)
+}
+
+fn catalog_context_window(json: &str, provider: &str, model: &str) -> Option<u64> {
+    let catalog: serde_json::Value = serde_json::from_str(json).ok()?;
+    let selector = format!("{provider}/{model}");
+    catalog["models"].as_array()?.iter().find_map(|entry| {
+        let id = entry["id"].as_str()?;
+        let selector_matches = entry["selector"].as_str().is_some_and(|s| s == selector);
+        let matches = id == model || selector_matches || id.ends_with(&format!("/{model}"));
+        matches
+            .then(|| entry["contextWindow"].as_u64())
+            .flatten()
+            .filter(|&window| window > 0)
+    })
 }
 
 impl Detector for OmpDetector {
@@ -680,9 +734,17 @@ impl Detector for OmpDetector {
         let transcript = transcript::read_omp(&path, id)?;
         let usage = self.usage(&path);
         let usage = usage.as_ref();
+        let context = usage.and_then(|u| {
+            let used = u.context?;
+            let provider = u.provider.as_deref()?;
+            let model = u.model.as_deref()?;
+            let window = self.window(provider, model)?;
+            Some(transcript::context_percent_of(used, window))
+        });
         Some(AgentStatus {
             tokens: usage.map(|u| u.tokens).filter(|t| t.total() > 0),
             model: usage.and_then(|u| u.model.clone()),
+            context,
             ..status(proc, transcript)
         })
     }
@@ -1028,6 +1090,40 @@ mod tests {
         let mut proc = claude_proc(None);
         proc.spec = crate::agents::spec("omp").unwrap();
         assert_eq!(det.assign(&[&proc]), HashMap::from([(77, None)]));
+    }
+
+    #[test]
+    fn omp_catalog_context_window_matches_model_and_selector() {
+        let json = r#"{"models":[
+            {"id":"DeepSeek-V4.1-Flash-1214","selector":"fpt-ai-factory/DeepSeek-V4.1-Flash-1214","contextWindow":1048576},
+            {"id":"org/model-x","contextWindow":200000},
+            {"id":"zero","contextWindow":0}
+        ]}"#;
+        assert_eq!(
+            catalog_context_window(json, "fpt-ai-factory", "DeepSeek-V4.1-Flash-1214"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            catalog_context_window(json, "other", "model-x"),
+            Some(200_000)
+        );
+        assert_eq!(catalog_context_window(json, "p", "zero"), None);
+        assert_eq!(catalog_context_window("{}", "p", "x"), None);
+        assert_eq!(catalog_context_window("not json", "p", "x"), None);
+    }
+
+    #[test]
+    fn omp_window_lookup_runs_once_per_model() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&calls);
+        let det = OmpDetector::with_window_lookup(PathBuf::new(), move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Some(1_000_000)
+        });
+        assert_eq!(det.window("p", "m"), Some(1_000_000));
+        assert_eq!(det.window("p", "m"), Some(1_000_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

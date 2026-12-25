@@ -16,6 +16,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   including `blocked` on a pending tool call or approval, with session id,
   resume (`omp --resume <id>`), token totals and model.
 
+### Fixed
+
+- oh-my-pi agents now show their context use, and long omp model names are
+  shortened (`DeepSeek-V4.1-Flash-1214` as `DeepSeek4.1`) so model, tokens
+  and context all fit in the rail.
+
 ## [0.3.5] - 2026-11-13
 
 ### Changed
